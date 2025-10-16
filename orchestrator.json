@@ -1,0 +1,1011 @@
+{
+  "name": "ClickToClassify Orchestrator",
+  "nodes": [
+    {
+      "parameters": {
+        "responseBody": "Unauthorized",
+        "responseCode": 401
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        40
+      ],
+      "id": "Respond_Unauthorized"
+    },
+    {
+      "parameters": {
+        "responseBody": "Replay Detected",
+        "responseCode": 409
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        640,
+        40
+      ],
+      "id": "Respond_Replay"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "click-to-classify/process",
+        "responseMode": "lastNode",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        -1200,
+        -20
+      ],
+      "id": "Webhook_Trigger"
+    },
+    {
+      "parameters": {
+        "values": {
+          "string": [
+            {
+              "name": "sharedSecret",
+              "value": "={{$env.N8N_SHARED_SECRET}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        -970,
+        -20
+      ],
+      "id": "Set_Secrets"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Build canonical payload string and basic validations\nconst body = $json.body || $json;\nconst headers = ($json.headers || {});\nconst sigHeader = headers['x-signature'] || headers['X-Signature'] || '';\nconst timestamp = body.timestamp;\nconst nonce = body.nonce;\nconst rows = Array.isArray(body.rows) ? body.rows : [];\nconst forceRefresh = !!body.forceRefresh;\n\nfunction canonicalizeRow(row) {\n  const ordered = {};\n  const keys = ['RowID','Name','LinkedIn URL','Force Refresh','Last Run','Team','Hierarchy','Confidence','Reasoning','Status','Provenance'];\n  // include only present keys but keep order for stable stringify\n  for (const k of keys) {\n    if (Object.prototype.hasOwnProperty.call(row, k)) ordered[k] = row[k];\n  }\n  // also copy any extra keys in lexical order to not lose data\n  const extras = Object.keys(row).filter(k => !keys.includes(k)).sort();\n  for (const k of extras) ordered[k] = row[k];\n  return ordered;\n}\n\nconst canonical = {\n  nonce,\n  timestamp,\n  rows: rows.map(canonicalizeRow),\n  forceRefresh,\n};\nconst payloadString = JSON.stringify(canonical);\n\n// Timestamp freshness (<= 120000 ms)\nlet validTimestamp = false;\ntry {\n  const now = Date.now();\n  const ts = new Date(timestamp).getTime();\n  validTimestamp = Number.isFinite(ts) && Math.abs(now - ts) <= 120000;\n} catch(e) { validTimestamp = false; }\n\nreturn [{ headers, sigHeader, nonce, timestamp, rows, forceRefresh, payloadString, validTimestamp }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        -740,
+        -20
+      ],
+      "id": "Fn_Canonicalize"
+    },
+    {
+      "parameters": {
+        "operation": "hmac",
+        "type": "sha256",
+        "value": "={{$json.payloadString}}",
+        "secret": "={{$item(0).$node[\"Set_Secrets\"].json.sharedSecret}}",
+        "encoding": "hex"
+      },
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        -510,
+        -20
+      ],
+      "id": "Crypto_HMAC"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$item(0).$node[\"Fn_Canonicalize\"].json.validTimestamp}}"
+            }
+          ],
+          "string": [
+            {
+              "value1": "={{$json.data}}",
+              "operation": "equal",
+              "value2": "={{$item(0).$node[\"Fn_Canonicalize\"].json.sigHeader}}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -280,
+        -20
+      ],
+      "id": "IF_SignatureAndTimeValid"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT nonce FROM nonce_store WHERE nonce = :nonce",
+        "additionalFields": {},
+        "values": {
+          "string": [
+            {
+              "name": "nonce",
+              "value": "={{$item(0).$node[\"Fn_Canonicalize\"].json.nonce}}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -140
+      ],
+      "id": "SQLite_CheckNonce",
+      "credentials": {
+        "sqlite": {
+          "id": "={{$env.SQLITE_CREDENTIAL_ID || 'SET_SQLITE_CREDENTIAL'}}",
+          "name": "SQLite-Local"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "// Decide if nonce exists\nconst rows = items[0].json.queryResult || items[0].json;\nconst exists = Array.isArray(rows) && rows.length > 0;\nreturn [{ nonceExists: exists }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        180,
+        -140
+      ],
+      "id": "Fn_NonceExists"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.nonceExists}}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        400,
+        -140
+      ],
+      "id": "IF_NonceAlreadyUsed"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO nonce_store (nonce, timestamp) VALUES (:nonce, :ts)",
+        "additionalFields": {},
+        "values": {
+          "string": [
+            {
+              "name": "nonce",
+              "value": "={{$item(0).$node[\"Fn_Canonicalize\"].json.nonce}}"
+            },
+            {
+              "name": "ts",
+              "value": "={{$item(0).$node[\"Fn_Canonicalize\"].json.timestamp}}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [
+        640,
+        -140
+      ],
+      "id": "SQLite_InsertNonce",
+      "credentials": {
+        "sqlite": {
+          "id": "={{$env.SQLITE_CREDENTIAL_ID || 'SET_SQLITE_CREDENTIAL'}}",
+          "name": "SQLite-Local"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 1,
+      "position": [
+        880,
+        -20
+      ],
+      "id": "Split_Rows"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Expand rows array from original body into individual items\nconst body = $item(0).$node['Fn_Canonicalize'].json;\nconst rows = body.rows || [];\nreturn rows.map(r => ({ json: { row: r, forceRefresh: body.forceRefresh, nonce: body.nonce, timestamp: body.timestamp } }));"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        640,
+        -20
+      ],
+      "id": "Fn_ExplodeRows"
+    },
+    {
+      "parameters": {
+        "values": {
+          "number": [
+            { "name": "attempt", "value": 1 },
+            { "name": "maxAttempts", "value": 3 }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        880,
+        -200
+      ],
+      "id": "Set_AttemptInit"
+    },
+    {
+      "parameters": {
+        "amount": 1,
+        "unit": "seconds"
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        -20
+      ],
+      "id": "Wait_RateLimit"
+    },
+    {
+      "parameters": {
+        "workflowId": "={{$env.CLASSIFIER_WORKFLOW_ID || 'ClickToClassify Classifier'}}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1,
+      "position": [
+        1360,
+        -20
+      ],
+      "id": "Exec_Classifier",
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "functionCode": "// Decide if this item needs retry\nconst status = $json.status || '';\nconst hasError = !!$json.error || /^Error::/.test(status);\nreturn [{ shouldRetry: hasError, status }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        -160
+      ],
+      "id": "Fn_ShouldRetry"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            { "value1": "={{$json.shouldRetry === true}}" }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1840,
+        -160
+      ],
+      "id": "IF_RetryNeeded"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Increase attempt and compute backoff seconds (1,2,4)\nconst attempt = Number($json.attempt || 1) + 1;\nconst maxAttempts = Number($json.maxAttempts || 3);\nconst backoffSeconds = Math.pow(2, attempt - 2); // when going from 1->2:1s, 2->3:2s, 3->4:4s\nreturn [{ ...$json, attempt, maxAttempts, backoffSeconds, shouldStop: attempt > maxAttempts }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        2080,
+        -220
+      ],
+      "id": "Fn_IncreaseAttempt"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            { "value1": "={{$json.shouldStop === true}}" }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2320,
+        -220
+      ],
+      "id": "IF_StopRetry"
+    },
+    {
+      "parameters": {
+        "amount": "={{$json.backoffSeconds || 1}}",
+        "unit": "seconds"
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [
+        2560,
+        -300
+      ],
+      "id": "Wait_Backoff"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Prepare Google Sheets writeback and retry bookkeeping\nconst input = $json;\nconst result = input;\nconst started = new Date($item(0).$node['Fn_Canonicalize'].json.timestamp).getTime();\nconst latencyMs = Date.now() - started;\nconst cacheHit = result.provenance === 'CacheHit';\nconst status = result.status || 'Done';\nconst outcome = status;\nconst modelUsed = result.modelUsed || (result.provenance === 'CacheHit' ? 'cache' : 'perplexity/openai');\nreturn [{
+  rowID: input.row?.RowID || input.rowID || '',
+  Team: result.team,
+  Hierarchy: result.hierarchy,
+  Confidence: result.confidence,
+  Reasoning: result.reasoning,
+  Status: status,
+  Provenance: result.provenance || 'Verified',
+  'Last Run': new Date().toISOString(),
+  audit: { timestamp: new Date().toISOString(), rowID: input.row?.RowID || input.rowID || '', latency_ms: latencyMs, cacheHit, outcome, modelUsed }
+}];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        1600,
+        -20
+      ],
+      "id": "Fn_PrepareWriteback"
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{$env.GSHEET_ID || 'SET_GOOGLE_SHEETS_ID'}}",
+        "range": "={{$env.GSHEET_RANGE || 'Sheet1!A:K'}}",
+        "key": "RowID",
+        "valueInputMode": "USER_ENTERED",
+        "options": {
+          "updateColumns": [
+            "Team",
+            "Hierarchy",
+            "Confidence",
+            "Reasoning",
+            "Status",
+            "Provenance",
+            "Last Run"
+          ],
+          "keyColumn": "RowID"
+        }
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        1840,
+        -20
+      ],
+      "id": "GS_Writeback",
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "={{$env.GSHEETS_CREDENTIAL_ID || 'SET_GSHEETS_CREDENTIAL'}}",
+          "name": "GoogleSheets"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (rowID, timestamp, latency_ms, cacheHit, outcome) VALUES (:rowID, :ts, :latency, :cacheHit, :outcome)",
+        "values": {
+          "string": [
+            { "name": "rowID", "value": "={{$json.audit.rowID}}" },
+            { "name": "ts", "value": "={{$json.audit.timestamp}}" },
+            { "name": "latency", "value": "={{$json.audit.latency_ms}}" },
+            { "name": "cacheHit", "value": "={{$json.audit.cacheHit ? 1 : 0}}" },
+            { "name": "outcome", "value": "={{$json.audit.outcome}}" }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [
+        2080,
+        -20
+      ],
+      "id": "SQLite_Audit",
+      "credentials": {
+        "sqlite": {
+          "id": "={{$env.SQLITE_CREDENTIAL_ID || 'SET_SQLITE_CREDENTIAL'}}",
+          "name": "SQLite-Local"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT datetime('now') AS generated_at, COUNT(*) AS total, SUM(CASE WHEN outcome='Done' THEN 1 ELSE 0 END) AS success, ROUND(AVG(latency_ms),2) AS avg_latency FROM audit_log WHERE timestamp >= datetime('now','-1 day')"
+      },
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [
+        2320,
+        -20
+      ],
+      "id": "SQLite_MetricsRollup",
+      "credentials": {
+        "sqlite": {
+          "id": "={{$env.SQLITE_CREDENTIAL_ID || 'SET_SQLITE_CREDENTIAL'}}",
+          "name": "SQLite-Local"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "toFile",
+        "options": {
+          "format": "csv",
+          "headers": true
+        }
+      },
+      "type": "n8n-nodes-base.spreadsheetFile",
+      "typeVersion": 1,
+      "position": [
+        2560,
+        -20
+      ],
+      "id": "Spreadsheet_Metrics"
+    },
+    {
+      "parameters": {
+        "fileName": "click-to-classify/Metrics.csv",
+        "fileContent": "={{$binary.data}}"
+      },
+      "type": "n8n-nodes-base.writeBinaryFile",
+      "typeVersion": 1,
+      "position": [
+        2800,
+        -20
+      ],
+      "id": "Write_Metrics"
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "click-to-classify/status",
+        "responseMode": "lastNode",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        -1200,
+        300
+      ],
+      "id": "Webhook_Status"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT COUNT(*) AS total, SUM(CASE WHEN outcome='Done' THEN 1 ELSE 0 END) AS success, AVG(latency_ms) AS avg_latency FROM audit_log WHERE timestamp >= datetime('now','-1 day')"
+      },
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [
+        -950,
+        300
+      ],
+      "id": "SQLite_StatusMetrics",
+      "credentials": {
+        "sqlite": {
+          "id": "={{$env.SQLITE_CREDENTIAL_ID || 'SET_SQLITE_CREDENTIAL'}}",
+          "name": "SQLite-Local"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "const row = (items[0].json.queryResult && items[0].json.queryResult[0]) || items[0].json;\nconst total = Number(row.total || 0);\nconst success = Number(row.success || 0);\nconst avg = Number(row.avg_latency || 0);\nreturn [{ total, successRate: total ? success/total : 0, avgLatencyMs: avg }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        -710,
+        300
+      ],
+      "id": "Fn_FormatStatus"
+    }
+    ,
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "click-to-classify/validate",
+        "responseMode": "lastNode",
+        "options": { "responseCode": 200 }
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [
+        -1200,
+        620
+      ],
+      "id": "Webhook_Validate"
+    },
+    {
+      "parameters": {
+        "values": { "string": [ { "name": "sharedSecret", "value": "={{$env.N8N_SHARED_SECRET}}" } ] },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 2,
+      "position": [
+        -970,
+        620
+      ],
+      "id": "Set_Secrets_Validate"
+    },
+    {
+      "parameters": {
+        "functionCode": "const body = $json.body || $json;\nconst headers = ($json.headers||{});\nconst sigHeader = headers['x-signature'] || headers['X-Signature'] || '';\nconst canonical = { nonce: body.nonce, timestamp: body.timestamp, rowID: body.rowID, status: body.status };\nconst payloadString = JSON.stringify(canonical);\nlet validTimestamp=false; try { const now=Date.now(); const ts=new Date(body.timestamp).getTime(); validTimestamp = Number.isFinite(ts) && Math.abs(now-ts) <= 120000; } catch(e){}\nreturn [{ payloadString, sigHeader, rowID: body.rowID, status: body.status, validTimestamp, nonce: body.nonce, timestamp: body.timestamp }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        -740,
+        620
+      ],
+      "id": "Fn_Canonicalize_Validate"
+    },
+    {
+      "parameters": {
+        "operation": "hmac",
+        "type": "sha256",
+        "value": "={{$json.payloadString}}",
+        "secret": "={{$item(0).$node[\"Set_Secrets_Validate\"].json.sharedSecret}}",
+        "encoding": "hex"
+      },
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        -510,
+        620
+      ],
+      "id": "Crypto_HMAC_Validate"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [ { "value1": "={{$item(0).$node[\\\"Fn_Canonicalize_Validate\\\"].json.validTimestamp}}" } ],
+          "string": [ { "value1": "={{$json.data}}", "operation": "equal", "value2": "={{$item(0).$node[\\\"Fn_Canonicalize_Validate\\\"].json.sigHeader}}" } ]
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -280,
+        620
+      ],
+      "id": "IF_SignatureAndTimeValid_Validate"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT nonce FROM nonce_store WHERE nonce = :nonce",
+        "values": { "string": [ { "name": "nonce", "value": "={{$item(0).$node[\"Fn_Canonicalize_Validate\"].json.nonce}}" } ] }
+      },
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        500
+      ],
+      "id": "SQLite_CheckNonce_Validate",
+      "credentials": { "sqlite": { "id": "={{$env.SQLITE_CREDENTIAL_ID || 'SET_SQLITE_CREDENTIAL'}}", "name": "SQLite-Local" } }
+    },
+    {
+      "parameters": {
+        "conditions": { "boolean": [ { "value1": "={{(Array.isArray($json.queryResult) && $json.queryResult.length>0)}}" } ] }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        180,
+        500
+      ],
+      "id": "IF_NonceAlreadyUsed_Validate"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO nonce_store (nonce, timestamp) VALUES (:nonce, :ts)",
+        "values": { "string": [ { "name": "nonce", "value": "={{$item(0).$node[\"Fn_Canonicalize_Validate\"].json.nonce}}" }, { "name": "ts", "value": "={{$item(0).$node[\"Fn_Canonicalize_Validate\"].json.timestamp}}" } ] }
+      },
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [
+        400,
+        500
+      ],
+      "id": "SQLite_InsertNonce_Validate",
+      "credentials": { "sqlite": { "id": "={{$env.SQLITE_CREDENTIAL_ID || 'SET_SQLITE_CREDENTIAL'}}", "name": "SQLite-Local" } }
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentId": "={{$env.GSHEET_ID || 'SET_GOOGLE_SHEETS_ID'}}",
+        "range": "={{$env.GSHEET_RANGE || 'Sheet1!A:K'}}",
+        "key": "RowID",
+        "valueInputMode": "USER_ENTERED",
+        "options": { "updateColumns": [ "Status", "Last Run" ], "keyColumn": "RowID" }
+      },
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4,
+      "position": [
+        640,
+        620
+      ],
+      "id": "GS_ValidateUpdate",
+      "credentials": { "googleSheetsOAuth2Api": { "id": "={{$env.GSHEETS_CREDENTIAL_ID || 'SET_GSHEETS_CREDENTIAL'}}", "name": "GoogleSheets" } }
+    },
+    {
+      "parameters": {
+        "functionCode": "return [{ rowID: $item(0).$node['Fn_Canonicalize_Validate'].json.rowID, Status: 'Done::Confirmed', 'Last Run': new Date().toISOString(), audit: { rowID: $item(0).$node['Fn_Canonicalize_Validate'].json.rowID, timestamp: new Date().toISOString(), latency_ms: 0, cacheHit: 0, outcome: 'Confirmed' } }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        640,
+        500
+      ],
+      "id": "Fn_ValidatePrepare"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO audit_log (rowID, timestamp, latency_ms, cacheHit, outcome) VALUES (:rowID, :ts, :latency, :cacheHit, :outcome)",
+        "values": { "string": [ { "name": "rowID", "value": "={{$json.audit.rowID}}" }, { "name": "ts", "value": "={{$json.audit.timestamp}}" }, { "name": "latency", "value": "={{$json.audit.latency_ms}}" }, { "name": "cacheHit", "value": "=0" }, { "name": "outcome", "value": "=Confirmed" } ] }
+      },
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [
+        880,
+        560
+      ],
+      "id": "SQLite_Audit_Validate",
+      "credentials": { "sqlite": { "id": "={{$env.SQLITE_CREDENTIAL_ID || 'SET_SQLITE_CREDENTIAL'}}", "name": "SQLite-Local" } }
+    }
+  ],
+  "connections": {
+    "Set_Secrets": {
+      "main": [
+        [
+          {
+            "node": "Fn_Canonicalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fn_Canonicalize": {
+      "main": [
+        [
+          {
+            "node": "Crypto_HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Crypto_HMAC": {
+      "main": [
+        [
+          {
+            "node": "IF_SignatureAndTimeValid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF_SignatureAndTimeValid": {
+      "main": [
+        [
+          {
+            "node": "SQLite_CheckNonce",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond_Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQLite_CheckNonce": {
+      "main": [
+        [
+          {
+            "node": "Fn_NonceExists",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fn_NonceExists": {
+      "main": [
+        [
+          {
+            "node": "IF_NonceAlreadyUsed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF_NonceAlreadyUsed": {
+      "main": [
+        [
+          {
+            "node": "SQLite_InsertNonce",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond_Replay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQLite_InsertNonce": {
+      "main": [
+        [
+          {
+            "node": "Fn_ExplodeRows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fn_ExplodeRows": {
+      "main": [
+        [
+          {
+            "node": "Set_AttemptInit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set_AttemptInit": {
+      "main": [
+        [
+          {
+            "node": "Split_Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split_Rows": {
+      "main": [
+        [
+          {
+            "node": "Wait_RateLimit",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Split_Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait_RateLimit": {
+      "main": [
+        [
+          {
+            "node": "Exec_Classifier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Exec_Classifier": {
+      "main": [
+        [
+          {
+            "node": "Fn_ShouldRetry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fn_ShouldRetry": {
+      "main": [
+        [ { "node": "IF_RetryNeeded", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF_RetryNeeded": {
+      "main": [
+        [ { "node": "Fn_IncreaseAttempt", "type": "main", "index": 0 } ],
+        [ { "node": "Fn_PrepareWriteback", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fn_IncreaseAttempt": {
+      "main": [
+        [ { "node": "IF_StopRetry", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF_StopRetry": {
+      "main": [
+        [ { "node": "Fn_PrepareWriteback", "type": "main", "index": 0 } ],
+        [ { "node": "Wait_Backoff", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Wait_Backoff": {
+      "main": [
+        [ { "node": "Exec_Classifier", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fn_PrepareWriteback": {
+      "main": [
+        [
+          { "node": "GS_Writeback", "type": "main", "index": 0 },
+          { "node": "SQLite_Audit", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Agg_Metrics": {
+      "main": [
+        [
+          {
+            "node": "Spreadsheet_Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Spreadsheet_Metrics": {
+      "main": [
+        [
+          {
+            "node": "Write_Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQLite_Audit": {
+      "main": [
+        [ { "node": "SQLite_MetricsRollup", "type": "main", "index": 0 } ]
+      ]
+    },
+    "SQLite_MetricsRollup": {
+      "main": [
+        [ { "node": "Spreadsheet_Metrics", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Webhook_Trigger": {
+      "main": [
+        [
+          {
+            "node": "Set_Secrets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook_Status": {
+      "main": [
+        [
+          {
+            "node": "SQLite_StatusMetrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQLite_StatusMetrics": {
+      "main": [
+        [
+          {
+            "node": "Fn_FormatStatus",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+    ,
+    "Webhook_Validate": {
+      "main": [
+        [ { "node": "Set_Secrets_Validate", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Set_Secrets_Validate": {
+      "main": [
+        [ { "node": "Fn_Canonicalize_Validate", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fn_Canonicalize_Validate": {
+      "main": [
+        [ { "node": "Crypto_HMAC_Validate", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Crypto_HMAC_Validate": {
+      "main": [
+        [ { "node": "IF_SignatureAndTimeValid_Validate", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF_SignatureAndTimeValid_Validate": {
+      "main": [
+        [ { "node": "SQLite_CheckNonce_Validate", "type": "main", "index": 0 } ],
+        []
+      ]
+    },
+    "SQLite_CheckNonce_Validate": {
+      "main": [
+        [ { "node": "IF_NonceAlreadyUsed_Validate", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF_NonceAlreadyUsed_Validate": {
+      "main": [
+        [ { "node": "SQLite_InsertNonce_Validate", "type": "main", "index": 0 } ],
+        []
+      ]
+    },
+    "SQLite_InsertNonce_Validate": {
+      "main": [
+        [ { "node": "Fn_ValidatePrepare", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fn_ValidatePrepare": {
+      "main": [
+        [ { "node": "GS_ValidateUpdate", "type": "main", "index": 0 }, { "node": "SQLite_Audit_Validate", "type": "main", "index": 0 } ]
+      ]
+    }
+  },
+  "pinData": {},
+  "active": false,
+  "settings": {
+    "timezone": "UTC"
+  },
+  "versionId": "click-to-classify-orchestrator-v1"
+}
+
+

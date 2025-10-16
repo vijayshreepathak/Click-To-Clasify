@@ -1,0 +1,473 @@
+{
+  "name": "ClickToClassify Classifier",
+  "nodes": [
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.start",
+      "typeVersion": 1,
+      "position": [
+        -1200,
+        -20
+      ],
+      "id": "Start"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Extract inputs and validate LinkedIn URL\nconst row = $json.row || $json;\nconst name = row.Name || $json.name || '';\nconst linkedinUrl = String(row['LinkedIn URL'] || $json.linkedinUrl || '');\nconst rowID = row.RowID || $json.rowID || '';\nconst forceRefresh = !!($json.forceRefresh || row.forceRefresh);\nconst urlOk = /^https?:\\/\\/(www\\.)?linkedin\\.com\\/in\\//i.test(linkedinUrl);\nif (!urlOk) { return [{ status: 'Error::InvalidURL', rowID, team: '', hierarchy: '', confidence: 0, reasoning: 'Invalid LinkedIn URL', provenance: 'Rejected' }]; }\nreturn [{ name, linkedinUrl, rowID, forceRefresh }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        -970,
+        -20
+      ],
+      "id": "Fn_Extract"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [ { "value1": "={{$json.forceRefresh === true}}" } ]
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -740,
+        -200
+      ],
+      "id": "IF_ForceRefresh"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Bypass cache\nreturn [{ cacheMiss: true }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        -510,
+        -200
+      ],
+      "id": "Fn_SkipCache"
+    },
+    {
+      "parameters": {
+        "operation": "hash",
+        "type": "sha256",
+        "value": "={{$json.linkedinUrl}}",
+        "encoding": "hex"
+      },
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        -740,
+        -20
+      ],
+      "id": "Crypto_Hash"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT data, last_updated FROM cache WHERE linkedin_hash = :hash AND datetime(last_updated) >= datetime('now','-7 days')",
+        "values": {
+          "string": [
+            { "name": "hash", "value": "={{$json.data}}" }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [
+        -510,
+        -20
+      ],
+      "id": "SQLite_GetCache",
+      "credentials": {
+        "sqlite": {
+          "id": "={{$env.SQLITE_CREDENTIAL_ID || 'SET_SQLITE_CREDENTIAL'}}",
+          "name": "SQLite-Local"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "// Determine cache hit\nconst res = items[0].json.queryResult || items[0].json;\nconst hit = Array.isArray(res) && res.length > 0;\nif (hit) {\n  try {\n    const parsed = JSON.parse(res[0].data);\n    return [{ ...parsed, provenance: 'CacheHit', modelUsed: 'cache' }];\n  } catch (e) { /* fallthrough to miss */ }\n}\nreturn [{ cacheMiss: true }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        -280,
+        -20
+      ],
+      "id": "Fn_CheckCache"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json.cacheMiss === true}}"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -50,
+        -20
+      ],
+      "id": "IF_CacheMiss"
+    },
+    {
+      "parameters": {
+        "url": "https://api.perplexity.ai/chat/completions",
+        "options": {},
+        "authentication": "predefinedCredentialType",
+        "requestMethod": "POST",
+        "jsonParameters": true,
+        "sendBinaryData": false,
+        "responseFormat": "json",
+        "headerParametersJson": "={\n  \"Authorization\": \"Bearer \" + $env.PERPLEXITY_API_KEY,\n  \"Content-Type\": \"application/json\"\n}",
+        "bodyParametersJson": "={\n  \"model\": \"sonar-small-online\",\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"Extract current_title, current_company, and employment history as strict JSON. Return only JSON.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"LinkedIn URL: \" + $json.linkedinUrl + \"\\nName: \" + $json.name\n    }\n  ],\n  \"temperature\": 0.2\n}"
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        190,
+        -160
+      ],
+      "id": "HTTP_Perplexity",
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{$json.error || $json.message || ($json.choices && $json.choices[0] && $json.choices[0].message && $json.choices[0].message.content ? null : 'error')}}",
+              "operation": "isEmpty"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        430,
+        -160
+      ],
+      "id": "IF_PerplexityOk"
+    },
+    {
+      "parameters": {
+        "operation": "chat",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "message": [
+            {
+              "content": "Extract current_title, current_company, and history (array of {title, company, years}) for the given person. Return ONLY compact JSON.",
+              "role": "system"
+            },
+            {
+              "content": "LinkedIn URL: {{$json.linkedinUrl}}\nName: {{$json.name}}",
+              "role": "user"
+            }
+          ]
+        },
+        "responseFormat": "json_object"
+      },
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 4,
+      "position": [
+        670,
+        -20
+      ],
+      "id": "OpenAI_Fallback",
+      "continueOnFail": true,
+      "credentials": {
+        "openAiApi": {
+          "id": "={{$env.OPENAI_CREDENTIAL_ID || 'SET_OPENAI_CREDENTIAL'}}",
+          "name": "OpenAI"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "// Normalize LLM output into {current_title, current_company, history[]}\nfunction coalesceFromPerplexity(j) {\n  try {\n    const content = j.choices?.[0]?.message?.content;\n    if (typeof content === 'string') return JSON.parse(content);\n    if (typeof j.output_text === 'string') return JSON.parse(j.output_text);\n  } catch(e) {}\n  return null;\n}\n\nconst p = $item(0).$node['HTTP_Perplexity'].json;\nlet data = coalesceFromPerplexity(p);\nif (!data) {\n  const oai = $item(0).$node['OpenAI_Fallback'].json;\n  data = (typeof oai.response === 'string') ? JSON.parse(oai.response) : oai;\n}\nif (!data) {\n  return [{ error: 'LLMExtractionFailed' }];\n}\n// basic shape\nconst current_title = data.current_title || data.title || '';
+const current_company = data.current_company || data.company || '';
+const history = Array.isArray(data.history) ? data.history : [];
+return [{ current_title, current_company, history }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        910,
+        -20
+      ],
+      "id": "Fn_ParseLLM"
+    },
+    {
+      "parameters": {
+        "url": "={{'https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&search=' + encodeURIComponent($json.current_company) + '&language=en&type=item'}}",
+        "options": {},
+        "responseFormat": "json"
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [
+        1150,
+        -20
+      ],
+      "id": "HTTP_Wikidata"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Fuzzy match company to Wikidata top result (token overlap)\nfunction normalize(s){ return String(s||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim(); }\nfunction tokenSet(s){ return new Set(normalize(s).split(/\s+/).filter(Boolean)); }\nfunction similarity(a,b){ const A=tokenSet(a), B=tokenSet(b); if(!A.size||!B.size) return 0; let inter=0; for(const t of A) if(B.has(t)) inter++; return inter/Math.max(A.size,B.size); }\nconst company = $json.current_company;\nconst results = $item(0).$node['HTTP_Wikidata'].json.search || [];\nconst top = results[0]?.label || results[0]?.display?.label?.value || '';\nconst score = similarity(company, top);\nlet confidenceAdj = 0;\nlet reason = '';
+if (score < 0.8) { confidenceAdj = -0.2; reason = `Company verification mismatch (wikidata:'${top}', sim:${score.toFixed(2)})`; }
+return [{ verifyScore: score, confidenceAdj, verifyLabel: top, reason }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        1390,
+        -20
+      ],
+      "id": "Fn_VerifyCompany"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Normalize titles and classify team/hierarchy\nfunction normalizeTitle(t){
+  let s = String(t||'');
+  const map = [
+    [/\bSr\.?\b/gi,'Senior'], [/\bJr\.?\b/gi,'Junior'], [/\bC\/S\s*Mgr\b/gi,'Customer Success Manager'],
+    [/\bVP\b/gi,'Vice President'], [/\bDir\.?\b/gi,'Director']
+  ];
+  for (const [re,rep] of map) s = s.replace(re,rep);
+  return s.trim();
+}
+function classify(title){
+  const t = title.toLowerCase();
+  const rules = [
+    { team:'Sales', hierarchy:'Manager', kw:['sales manager','account manager','gerente de ventas'] },
+    { team:'Product', hierarchy:'Manager', kw:['product manager','responsable produit','pm'] },
+    { team:'Design/UX', hierarchy:'IC', kw:['ux designer','ui/ux','diseñador ux'] },
+    { team:'Engineering', hierarchy:'IC', kw:['software engineer','developer','desarrollador'] },
+    { team:'Customer Success', hierarchy:'Manager', kw:['customer success manager','csm'] }
+  ];
+  for (const r of rules) {
+    if (r.kw.some(k => t.includes(k))) return { team:r.team, hierarchy:r.hierarchy, ambiguous:false };
+  }
+  // seniority cues
+  let hierarchy = /\b(head|director|lead|manager|vice president|vp)\b/.test(t) ? 'Manager' : 'IC';
+  // ambiguous if very generic
+  const ambiguous = /(specialist|consultant|associate|staff|team member)/.test(t) || t.split(/\s+/).length <= 2;
+  let team = 'Unknown';
+  if (/sales|account|revenue/.test(t)) team='Sales';
+  else if (/product/.test(t)) team='Product';
+  else if (/(ux|design|designer)/.test(t)) team='Design/UX';
+  else if (/(engineer|developer|software)/.test(t)) team='Engineering';
+  else if (/(customer success|csm)/.test(t)) team='Customer Success';
+  return { team, hierarchy, ambiguous };
+}
+const norm = normalizeTitle($item(0).$node['Fn_ParseLLM'].json.current_title);
+const base = classify(norm);
+return [{ normalized_title: norm, baseTeam: base.team, baseHierarchy: base.hierarchy, ambiguous: base.ambiguous }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        1630,
+        -20
+      ],
+      "id": "Fn_NormalizeClassify"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            { "value1": "={{$json.ambiguous === true}}" }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1870,
+        -20
+      ],
+      "id": "IF_Ambiguous"
+    },
+    {
+      "parameters": {
+        "operation": "chat",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "message": [
+            { "role": "system", "content": "Given a job title, pick best team from [Sales, Product, Design/UX, Engineering, Customer Success] and hierarchy from [IC, Manager]. Return JSON {team, hierarchy}." },
+            { "role": "user", "content": "Title: {{$item(0).$node['Fn_NormalizeClassify'].json.normalized_title}}" }
+          ]
+        },
+        "temperature": 0
+      },
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 4,
+      "position": [
+        2110,
+        -160
+      ],
+      "id": "OpenAI_Refine",
+      "credentials": {
+        "openAiApi": {
+          "id": "={{$env.OPENAI_CREDENTIAL_ID || 'SET_OPENAI_CREDENTIAL'}}",
+          "name": "OpenAI"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "// Finalize result, compute confidence and status\nconst baseTeam = $item(0).$node['Fn_NormalizeClassify'].json.baseTeam;\nconst baseHierarchy = $item(0).$node['Fn_NormalizeClassify'].json.baseHierarchy;\nlet team = baseTeam;\nlet hierarchy = baseHierarchy;\nif ($item(0).$node['IF_Ambiguous'].context?.sourcePath === 'main' && $item(0).$node['OpenAI_Refine']?.json?.response) {
+  try { const r = JSON.parse($item(0).$node['OpenAI_Refine'].json.response); team=r.team||team; hierarchy=r.hierarchy||hierarchy; } catch(e) {}
+}
+const verifyAdj = $item(0).$node['Fn_VerifyCompany'].json.confidenceAdj || 0;
+let confidence = 0.8 + verifyAdj; // base 0.8 then adjust
+confidence = Math.max(0, Math.min(1, confidence));
+let reasoning = [];
+if (verifyAdj < 0) reasoning.push($item(0).$node['Fn_VerifyCompany'].json.reason);
+reasoning.push('Title normalized: ' + $item(0).$node['Fn_NormalizeClassify'].json.normalized_title);
+const status = confidence < 0.6 ? 'Needs Review' : 'Done';
+const provenance = 'Verified';
+return [{ team, hierarchy, confidence, reasoning: reasoning.join('; '), status, provenance, modelUsed: 'perplexity-or-openai' }];"
+      },
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [
+        2350,
+        -20
+      ],
+      "id": "Fn_Finalize"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT OR REPLACE INTO cache (linkedin_hash, data, last_updated) VALUES (:hash, :data, :ts)",
+        "values": {
+          "string": [
+            { "name": "hash", "value": "={{$item(0).$node['Crypto_Hash'].json.data}}" },
+            { "name": "data", "value": "={{JSON.stringify({team:$json.team, hierarchy:$json.hierarchy, confidence:$json.confidence, reasoning:$json.reasoning, status:$json.status, provenance:$json.provenance, modelUsed:$json.modelUsed})}}" },
+            { "name": "ts", "value": "={{new Date().toISOString()}}" }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [
+        2590,
+        -20
+      ],
+      "id": "SQLite_SetCache",
+      "credentials": {
+        "sqlite": {
+          "id": "={{$env.SQLITE_CREDENTIAL_ID || 'SET_SQLITE_CREDENTIAL'}}",
+          "name": "SQLite-Local"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Fn_Extract": {
+      "main": [
+        [ { "node": "IF_ForceRefresh", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF_ForceRefresh": {
+      "main": [
+        [ { "node": "Fn_SkipCache", "type": "main", "index": 0 } ],
+        [ { "node": "Crypto_Hash", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fn_SkipCache": {
+      "main": [
+        [ { "node": "IF_CacheMiss", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Crypto_Hash": {
+      "main": [
+        [ { "node": "SQLite_GetCache", "type": "main", "index": 0 } ]
+      ]
+    },
+    "SQLite_GetCache": {
+      "main": [
+        [ { "node": "Fn_CheckCache", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fn_CheckCache": {
+      "main": [
+        [ { "node": "IF_CacheMiss", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF_CacheMiss": {
+      "main": [
+        [ { "node": "HTTP_Perplexity", "type": "main", "index": 0 } ],
+        []
+      ]
+    },
+    "HTTP_Perplexity": {
+      "main": [
+        [ { "node": "IF_PerplexityOk", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF_PerplexityOk": {
+      "main": [
+        [ { "node": "OpenAI_Fallback", "type": "main", "index": 0 } ],
+        [ { "node": "Fn_ParseLLM", "type": "main", "index": 0 } ]
+      ]
+    },
+    "OpenAI_Fallback": {
+      "main": [
+        [ { "node": "Fn_ParseLLM", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fn_ParseLLM": {
+      "main": [
+        [ { "node": "HTTP_Wikidata", "type": "main", "index": 0 } ]
+      ]
+    },
+    "HTTP_Wikidata": {
+      "main": [
+        [ { "node": "Fn_VerifyCompany", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fn_VerifyCompany": {
+      "main": [
+        [ { "node": "Fn_NormalizeClassify", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fn_NormalizeClassify": {
+      "main": [
+        [ { "node": "IF_Ambiguous", "type": "main", "index": 0 } ]
+      ]
+    },
+    "IF_Ambiguous": {
+      "main": [
+        [ { "node": "OpenAI_Refine", "type": "main", "index": 0 } ],
+        [ { "node": "Fn_Finalize", "type": "main", "index": 0 } ]
+      ]
+    },
+    "OpenAI_Refine": {
+      "main": [
+        [ { "node": "Fn_Finalize", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Fn_Finalize": {
+      "main": [
+        [ { "node": "SQLite_SetCache", "type": "main", "index": 0 } ]
+      ]
+    }
+  },
+  "pinData": {},
+  "active": false,
+  "settings": { "timezone": "UTC" },
+  "versionId": "click-to-classify-classifier-v1"
+}
+
+
